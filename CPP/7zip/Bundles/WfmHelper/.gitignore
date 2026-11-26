@@ -4,3 +4,6 @@
 # Linked helper binaries.
 /wfm-7zip-helper.elf
 /wfm-7zip-helper-linux
+
+/_o_macos/
+/wfm-7zip-helper-macos

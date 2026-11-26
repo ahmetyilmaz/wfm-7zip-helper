@@ -101,6 +101,85 @@ Progress messages are limited to one every 200 ms during extraction, with
 immediate initial and final updates. Internal counters still update on every
 callback. The main program continues to calculate the displayed speed and ETA.
 
+
+### Optional extraction controls and logs
+
+After the last item, append zero or more TLVs: big-endian uint32 ID, big-endian
+uint32 byte length, then value. Field 1 is overwrite approval, field 2 is safe
+continuation: each has length 1 and value 0 or 1. Field 3 has length 4 and a
+big-endian uint32 thread count from 1 to 32. Unknown fields are skipped; malformed
+fields reject the request. Explicit fields override process environment defaults.
+
+Continuation is on by default, including legacy IPC requests. `WFM_CONTINUE=0`
+or TLV 2 value 0 disables it. It is attempted for `.7z` and `.zip` single-volume
+ordinary inputs. Other names/formats, split, RAR and compound inputs use ordinary
+extraction and log `continue_fallback`; this never claims resumability. Detected
+multipart inputs fall back before extraction; a newly requested volume during
+extraction fails closed instead of restarting after partial publication.
+
+`WFM_THREADS=1` through `32` requests a decoder limit. Unset/invalid values use
+`sysconf(_SC_NPROCESSORS_ONLN)`, minimum 1, capped at 32, the bundled LZMA2/XZ
+`C/MtDec.h` ceiling. Explicit limits apply to configurable 7-Zip handlers before
+and after open. Handlers can impose lower native limits. This is an upper bound,
+not evidence that all CPUs run: solid LZMA may remain serial; dictionaries and
+per-worker memory can constrain decoding and allocation failures are errors.
+No extra archive jobs are created to fill CPUs. Input/output worker threads are
+separate. RAR uses its own detected count capped at 32 and serialized sessions;
+its adapter does not currently expose the optional 7-Zip thread override.
+
+Continuation never hashes the source archive. The v2 journal identity uses the
+pinned descriptor's device, inode, size and nanosecond modification/change times.
+Before publishing each file and at completion, it checks that metadata again.
+Path replacement cannot switch the pinned source. Copying/replacing/modifying an
+archive invalidates resume reuse; metadata is not a cryptographic content identity.
+Concurrent source/destination mutation is unsupported, including adversarial races.
+Legacy content-keyed journals are left untouched and are not reused: start in a
+fresh destination when upgrading, retaining old outputs if they are needed.
+
+New-file SHA-256 digests are calculated incrementally as output is accepted, and
+recorded only after native archive checksum success and writer completion. There
+is no pre-publication output reread or final whole-output checksum pass. On retry,
+only an existing recorded output is opened without following symlinks and fully
+SHA-256 checked, then skipped if its digest matches. Verification honors cancellation
+and logs `verify_started`, `verified`, or `verify_failed`. Missing outputs are
+extracted. Changed/unreadable outputs and unrelated, unrecorded files fail closed
+without overwriting them; unrecorded files are not hashed. Native archive CRC/hash
+checks remain enabled. There is no independent post-write readback validation;
+these checks do not authenticate the publisher or protect concurrent modifications.
+Publication uses hard links where supported. On PS5 BFS, which rejects hard
+links, it reserves the final name exclusively, rechecks the owned inode, and
+renames the completed temporary output over that reservation. This avoids data
+copies and rejects existing files/symlinks. Do not delete or replace destination
+entries concurrently: renameat cannot provide atomic NOREPLACE against an external
+change after the inode check. A crash may leave an unrecorded reservation, which
+continuation preserves/refuses rather than overwriting automatically.
+
+The private bounded journal appends one record per completion. A truncated journal
+tail fails closed; remove or repair state only after inspecting preserved outputs.
+A crash after publication but before recording can leave an unrecorded output,
+which continuation refuses to overwrite.
+
+The existing WFM loader does not easily set a helper process environment, and
+its unchanged client cannot toggle these controls at runtime. Set environment
+variables in the helper process environment, or use a custom client sending TLVs.
+`tests/ipc_client.py` at the repository root is a runnable example:
+
+```sh
+python3 tests/ipc_client.py /absolute/archive.zip /absolute/output /tmp/wfm-7zip-helper.sock
+```
+
+Each task creates a JSONL entry log before extraction. `WFM_LOG_DIR` overrides
+the default `/data/wfm/logs` on PS5 or `/tmp/wfm-helper-<uid>` on hosts. The
+directory must already have an existing parent and be owned by the helper user,
+with no group or other permissions; the helper creates it with mode 0700 when
+absent. Logs are created exclusively with mode 0600, subject to umask. Every
+entry in the directory counts toward the limit of 128; each new task log is
+capped at 64 MiB. This limits helper-created logs to at most 8 GiB when the
+directory contains only these logs; existing files can already exceed that size.
+The helper never deletes files. A full or inaccessible directory, invalid
+permissions, write failure, or log-size limit fails the task with
+`archive_io_error`. The owner must manage retained files manually.
+
 ## Output safety and limits
 
 Archive members are normalized as the selected backend presents them for extraction.
@@ -153,7 +232,7 @@ position, then performs the requested seek. Startup failure falls back to
 ordinary synchronous reads. Extra memory is bounded to 4 MiB per input stream.
 
 RAR input uses UnRAR's own buffering and internal RAR5 multithreaded decoder,
-with the detected thread count capped at four. RAR versions and data blocks
+with the detected thread count capped at 32. RAR versions and data blocks
 that do not support parallel decoding retain their native serial behavior.
 The adapter lists metadata through UnRAR and exposes the same property and
 extraction callback interfaces used by the 7-Zip output layer. It invokes only
@@ -228,6 +307,8 @@ Individual builds are also available:
 ```sh
 make ps5
 make linux
+make macos  # macOS host
+make test   # native host build and IPC tests
 ```
 
 The PS5 build uses `$PS5_PAYLOAD_SDK/toolchain/prospero.mk`. The Linux daemon

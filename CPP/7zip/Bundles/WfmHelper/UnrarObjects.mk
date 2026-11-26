@@ -13,7 +13,7 @@ ENGINE_OBJECTS += $(UNRAR_OBJECTS)
 UNRAR_FLAGS := -std=c++11 -O2 -fno-rtti -ffunction-sections -fdata-sections -pthread \
   -Wno-logical-op-parentheses -Wno-switch -Wno-dangling-else \
   -D_UNIX -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -DRARDLL -DRAR_SMP \
-  -DWFM_UNRAR_UTF8 -DWFM_UNRAR_THREADS=4
+  -DWFM_UNRAR_UTF8 -DWFM_UNRAR_THREADS=32
 
 .PHONY: check-unrar
 check-unrar:

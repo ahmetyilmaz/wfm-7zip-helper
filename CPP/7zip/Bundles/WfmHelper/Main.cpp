@@ -3,7 +3,9 @@
 
 #include "WfmProtocol.h"
 #include "WfmEngine.h"
+#include "WfmOptions.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -22,8 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
-#else
-#include <dirent.h>
+#elif defined(__linux__)
 #include <sys/prctl.h>
 #endif
 
@@ -47,6 +48,24 @@ extern "C" int sceKernelSendNotificationRequest(int device,
 #define WFM_HELPER_LOCK "/tmp/wfm-7zip-helper.lock"
 #endif
 
+// Native tests can isolate the local IPC endpoint; PS5 keeps its fixed paths.
+static const char *SocketPath(void)
+{
+#ifndef WFM_PLATFORM_PS5
+  const char *path = getenv("WFM_HELPER_SOCKET_PATH");
+  if (path && *path) return path;
+#endif
+  return WFM_HELPER_SOCKET;
+}
+static const char *LockPath(void)
+{
+#ifndef WFM_PLATFORM_PS5
+  const char *path = getenv("WFM_HELPER_LOCK_PATH");
+  if (path && *path) return path;
+#endif
+  return WFM_HELPER_LOCK;
+}
+
 static volatile sig_atomic_t gStopping;
 static int gServerFd = -1;
 static pthread_mutex_t gTaskMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -60,7 +79,11 @@ struct ExtractWork
   char **destinations;
   size_t itemCount;
   char *password;
-  int overwrite;
+  WfmExtractOptions options;
+  int logFd;
+  size_t logSize;
+  int logFailed;
+  int logWriterFailed; /* Only the task writer accesses this field. */
   int cancelRequested;
   uint32_t state;
   uint32_t currentIndex;
@@ -97,7 +120,7 @@ static void SetProcessName(void)
 {
 #ifdef WFM_PLATFORM_PS5
   (void)syscall(SYS_thr_set_name, -1, WFM_HELPER_PROCESS_NAME);
-#else
+#elif defined(__linux__)
   (void)prctl(PR_SET_NAME, WFM_HELPER_PROCESS_NAME, 0, 0, 0);
 #endif
 }
@@ -140,7 +163,7 @@ static pid_t FindPreviousProcess(void)
   free(buffer);
   return found;
 }
-#else
+#elif defined(__linux__)
 static pid_t FindPreviousProcess(void)
 {
   const pid_t self = getpid();
@@ -180,6 +203,8 @@ static pid_t FindPreviousProcess(void)
   closedir(directory);
   return found;
 }
+#else
+static pid_t FindPreviousProcess(void) { return -1; }
 #endif
 
 static int StopPreviousProcesses(void)
@@ -220,7 +245,7 @@ static void StopHandler(int signalNumber)
 
 static int AcquireInstanceLock(void)
 {
-  const int fd = open(WFM_HELPER_LOCK, O_CREAT | O_RDWR, 0600);
+  const int fd = open(LockPath(), O_CREAT | O_RDWR, 0600);
   if (fd < 0)
     return -1;
   if (flock(fd, LOCK_EX | LOCK_NB) != 0)
@@ -236,7 +261,7 @@ static int AcquireInstanceLock(void)
 static int CreateServer(void)
 {
   struct sockaddr_un address;
-  const size_t pathLen = strlen(WFM_HELPER_SOCKET);
+  const size_t pathLen = strlen(SocketPath());
   mode_t oldMask;
   int fd;
 
@@ -252,7 +277,7 @@ static int CreateServer(void)
 
   memset(&address, 0, sizeof(address));
   address.sun_family = AF_UNIX;
-  memcpy(address.sun_path, WFM_HELPER_SOCKET, pathLen + 1);
+  memcpy(address.sun_path, SocketPath(), pathLen + 1);
 #ifdef WFM_PLATFORM_PS5
   address.sun_len = (unsigned char)SUN_LEN(&address);
   const socklen_t addressLen = address.sun_len;
@@ -261,7 +286,7 @@ static int CreateServer(void)
       sun_path) + pathLen + 1);
 #endif
 
-  unlink(WFM_HELPER_SOCKET);
+  unlink(SocketPath());
   oldMask = umask(0077);
   const int bindResult = bind(fd, (struct sockaddr *)&address, addressLen);
   umask(oldMask);
@@ -277,7 +302,7 @@ static int CreateServer(void)
   {
     const int savedErrno = errno;
     close(fd);
-    unlink(WFM_HELPER_SOCKET);
+    unlink(SocketPath());
     errno = savedErrno;
     return -1;
   }
@@ -401,26 +426,7 @@ static int ParseExtractRequest(const char *payload, uint32_t payloadSize,
       return -1;
   }
 
-  /* Future optional fields are appended as field-id, length and value. */
-  while (offset < payloadSize)
-  {
-    uint32_t extensionId;
-    uint32_t extensionLength;
-    if ((uint64_t)payloadSize - offset < 8)
-      return -1;
-    extensionId = WfmRead32(data + offset);
-    extensionLength = WfmRead32(data + offset + 4);
-    offset += 8;
-    if (extensionLength > (uint64_t)payloadSize - offset)
-      return -1;
-    if (extensionId == 1)
-    {
-      if (extensionLength != 1 || data[offset] > 1) return -1;
-      work->overwrite = data[offset];
-    }
-    offset += extensionLength;
-  }
-  return 0;
+  return WfmOptionsParse(data + offset, (size_t)(payloadSize - offset), &work->options);
 }
 
 static int EngineIsCanceled(void *context)
@@ -428,7 +434,7 @@ static int EngineIsCanceled(void *context)
   struct ExtractWork *work = (struct ExtractWork *)context;
   int canceled;
   pthread_mutex_lock(&gTaskMutex);
-  canceled = work->cancelRequested || gStopping;
+  canceled = work->cancelRequested || work->logFailed || gStopping;
   pthread_mutex_unlock(&gTaskMutex);
   return canceled;
 }
@@ -531,17 +537,106 @@ static const char *EngineErrorCode(int result)
   }
 }
 
+/* All entry records for a task are serialized and bounded. */
+static int OpenTaskLog(uint64_t requestId)
+{
+  char name[128];
+#ifndef WFM_PLATFORM_PS5
+  char fallback[128];
+#endif
+  const char *dir = getenv("WFM_LOG_DIR");
+  struct stat st;
+  if (!dir || !*dir) {
+#ifdef WFM_PLATFORM_PS5
+    dir = "/data/wfm/logs";
+#else
+    snprintf(fallback, sizeof(fallback), "/tmp/wfm-helper-%lu", (unsigned long)getuid());
+    dir = fallback;
+#endif
+  }
+  (void)mkdir(dir, 0700);
+  int d = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  if (d < 0) return -1;
+  if (fstat(d, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) != 0) { close(d); return -1; }
+  /* Serialize count and creation across tasks and helper processes. */
+  if (flock(d, LOCK_EX) != 0) { close(d); return -1; }
+  DIR *entries = fdopendir(dup(d));
+  if (!entries) { close(d); return -1; }
+  unsigned count = 0;
+  struct dirent *entry;
+  while ((entry = readdir(entries)) != NULL) {
+    if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) ++count;
+  }
+  closedir(entries);
+  if (count >= 128) { close(d); return -1; }
+  int fd = -1;
+  for (unsigned i = 0; i < 1000; ++i) {
+    snprintf(name, sizeof(name), "task-%lu-%llu-%u.txt", (unsigned long)getpid(), (unsigned long long)requestId, i);
+    fd = openat(d, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd >= 0) break;
+  }
+  close(d);
+  return fd;
+}
+
+static void LogEntry(void *context, const char *path, WfmEntryEvent event)
+{
+  ExtractWork *work = (ExtractWork *)context;
+  static const char *names[] = { "discovered", "started", "completed", "skipped", "failed", "verify_started", "verified", "verify_failed", "continue_fallback" };
+  if (work->logWriterFailed) return;
+  int failed = 0;
+  {
+    size_t n = path ? strlen(path) : 0;
+    if (n > (64U * 1024U * 1024U - 128U) / 6U) failed = 1;
+    else {
+      size_t cap = n + 64, used = 0;
+      char *line = (char *)malloc(cap);
+      if (!line) failed = 1;
+      else {
+        used = snprintf(line, cap, "Event: %s, Path: ", names[event]);
+        for (size_t i = 0; i < n; ++i) {
+          unsigned char c = (unsigned char)path[i];
+          if (c < 32) used += snprintf(line + used, cap - used, "\\u%04x", c);
+          else { if (c == '"' || c == '\\') line[used++] = '\\'; line[used++] = (char)c; }
+        }
+        line[used++] = '\n';
+        if (used > 64U * 1024U * 1024U - work->logSize) failed = 1;
+        else {
+          size_t off = 0;
+          while (off < used) { ssize_t wrote = write(work->logFd, line + off, used - off); if (wrote < 0 && errno == EINTR) continue; if (wrote <= 0) { failed = 1; break; } off += (size_t)wrote; }
+          work->logSize += off;
+        }
+        free(line);
+      }
+    }
+  }
+  if (failed) {
+    work->logWriterFailed = 1;
+    pthread_mutex_lock(&gTaskMutex);
+    work->logFailed = 1;
+    pthread_mutex_unlock(&gTaskMutex);
+  }
+}
+
 static void *ExtractWorker(void *argument)
 {
   struct ExtractWork *work = (struct ExtractWork *)argument;
   struct WfmEngineCallbacks callbacks;
   int engineResult = WFM_ENGINE_OK;
+  WfmEngineOptions options = {};
   char message[256] = { 0 };
 
   callbacks.context = work;
   callbacks.isCanceled = EngineIsCanceled;
   callbacks.setProgress = EngineSetProgress;
   callbacks.setCurrentFile = EngineSetCurrentFile;
+
+  options.numThreads = work->options.decoderThreads;
+  options.continueExtraction = work->options.continueExtraction;
+  options.entryContext = work;
+  options.entryEvent = LogEntry;
+  work->logFd = OpenTaskLog(work->requestId);
+  if (work->logFd < 0) { engineResult = WFM_ENGINE_IO_ERROR; snprintf(message, sizeof(message), "Cannot create private entry log"); }
 
   if (work->itemCount > 1)
   {
@@ -566,9 +661,9 @@ static void *ExtractWorker(void *argument)
     work->itemPackSize = itemPackSize;
     pthread_mutex_unlock(&gTaskMutex);
     EngineSetCurrentFile(work, work->sources[i]);
-    engineResult = WfmEngineExtract(work->sources[i], work->destinations[i],
-        work->password ? work->password : "", work->overwrite != 0,
-        &callbacks, message, sizeof(message));
+    engineResult = WfmEngineExtractWithOptions(work->sources[i], work->destinations[i],
+        work->password ? work->password : "", work->options.overwrite,
+        &callbacks, &options, message, sizeof(message));
     if (engineResult != WFM_ENGINE_OK) break;
     if (work->itemCount > 1 && work->totalPackSize)
       EngineSetProgress(work, 1, 1);
@@ -582,6 +677,12 @@ static void *ExtractWorker(void *argument)
     pthread_mutex_unlock(&gTaskMutex);
   }
 
+  int closeFailed = work->logFd >= 0 && close(work->logFd) != 0;
+  pthread_mutex_lock(&gTaskMutex);
+  if (closeFailed) work->logFailed = 1;
+  int logFailed = work->logFailed;
+  pthread_mutex_unlock(&gTaskMutex);
+  if (logFailed) { engineResult = WFM_ENGINE_IO_ERROR; snprintf(message, sizeof(message), "Entry log failed or exceeded 64 MiB limit"); }
   pthread_mutex_lock(&gTaskMutex);
   if (engineResult == WFM_ENGINE_OK)
   {
@@ -625,6 +726,7 @@ static int StartExtract(int fd, const struct WfmFrame *frame,
     return SendError(fd, frame->requestId, "out_of_memory", "Out of memory");
   work->clientFd = fd;
   work->requestId = frame->requestId;
+  WfmOptionsDefaults(&work->options);
   if (ParseExtractRequest(payload, frame->payloadSize, work) != 0)
   {
     ClearExtractWork(work);
@@ -942,7 +1044,7 @@ int main(void)
   if (gServerFd >= 0)
     close(gServerFd);
   gServerFd = -1;
-  unlink(WFM_HELPER_SOCKET);
+  unlink(SocketPath());
   close(lockFd);
   return 0;
 }

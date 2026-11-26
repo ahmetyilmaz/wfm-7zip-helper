@@ -11,6 +11,22 @@ struct WfmEngineCallbacks
   void (*setCurrentFile)(void *context, const char *path);
 };
 
+enum WfmEntryEvent { WFM_ENTRY_DISCOVERED, WFM_ENTRY_STARTED,
+  WFM_ENTRY_COMPLETED, WFM_ENTRY_SKIPPED, WFM_ENTRY_FAILED,
+  WFM_ENTRY_VERIFY_STARTED, WFM_ENTRY_VERIFIED, WFM_ENTRY_VERIFY_FAILED,
+  WFM_ENTRY_CONTINUE_FALLBACK };
+
+struct WfmEngineDiagnostics { uint64_t sourceHashBytes; uint64_t outputHashBytes; };
+
+struct WfmEngineOptions
+{
+  WfmEngineDiagnostics *diagnostics; /* Optional per-invocation hash byte counts. */
+  unsigned int numThreads; /* 0 detects online CPUs capped32; otherwise 1..32. */
+  bool continueExtraction;
+  void *entryContext;
+  void (*entryEvent)(void *context, const char *path, WfmEntryEvent event);
+};
+
 enum WfmEngineResult
 {
   WFM_ENGINE_OK = 0,
@@ -29,6 +45,12 @@ enum WfmEngineResult
 int WfmEngineExtract(const char *source, const char *destination,
     const char *password, bool overwrite,
     const struct WfmEngineCallbacks *callbacks,
+    char *message, unsigned int messageSize);
+
+int WfmEngineExtractWithOptions(const char *source, const char *destination,
+    const char *password, bool overwrite,
+    const struct WfmEngineCallbacks *callbacks,
+    const struct WfmEngineOptions *options,
     char *message, unsigned int messageSize);
 
 #endif

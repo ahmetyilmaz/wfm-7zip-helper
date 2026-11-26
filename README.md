@@ -17,7 +17,7 @@ PS5 Web File Manager will start it through the local ELF loader during startup. 
 ## Features
 
 - Extract 7z, RAR/RAR5, ZIP/ZIPX, TAR, GZIP, BZIP2, XZ, Zstandard, Unix Compress, LZMA, PPMd, ARJ, CPIO, LZH/LHA, CAB, XAR/XIP, and numbered split archives.
-- Use UnRAR's internal RAR5 multithreaded decoding with up to four threads, plus the existing buffered output writer. The backend is included in the same helper; the main program and IPC protocol need no update.
+- Use UnRAR's internal RAR5 multithreaded decoding with up to 32 detected threads, plus the existing buffered output writer. The backend is included in the same helper; the main program and IPC protocol need no update.
 - Support files ending with `.7z`, `.001`, `.zip`, `.zipx`, `.rar`, `.part01.rar`, `.arj`, `.bz2`, `.bzip2`, `.tbz`, `.tbz2`, `.cab`, `.gz`, `.gzip`, `.tgz`, `.tpz`, `.lzh`, `.lha`, `.tar`, `.xz`, `.txz`, `.z`, `.taz`, `.zst`, `.tzst`, `.xar`, `.xip`, `.cpio`, `.lzma`, and `.pmd` through PS5 Web File Manager.
 - Decode and extract compound TAR archives ending with `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz`, `.tbz2`, `.tar.xz`, or `.txz`.
 - Load subsequent multipart volumes automatically. Only the first volume is submitted directly: base `.rar`, `.part01.rar`, or `.001`.
@@ -63,6 +63,8 @@ Individual targets are also available:
 ```sh
 make ps5
 make linux
+make macos  # macOS host
+make test   # native host build and IPC tests
 ```
 
 Run the Linux helper for local integration testing:
@@ -72,6 +74,24 @@ Run the Linux helper for local integration testing:
 ```
 
 The Linux helper listens on `/tmp/wfm-7zip-helper.sock`. The PS5 helper listens on `/system_tmp/wfm-7zip-helper.sock`.
+
+## Optional controls and logs
+
+Continuation defaults on for ordinary single-volume `.7z` and `.zip` inputs,
+including unchanged WFM clients; unsupported formats fall back to ordinary
+extraction with a `continue_fallback` log. `WFM_CONTINUE=0` disables continuation.
+Decoder threads default to detected online CPUs capped at the bundled decoder's
+32-thread ceiling. `WFM_THREADS=1..32` or IPC overrides configurable 7-Zip handlers;
+actual parallelism depends on format, coding blocks and memory. Continuation never
+checksums the archive: a versioned metadata identity selects the resume journal.
+New output digests are calculated while writing, without any output reread.
+Only existing checkpointed files are SHA-256 checked on retry and skipped if good;
+missing outputs are extracted. Changed or unrelated files are preserved as conflicts.
+There is no final whole-output checksum pass. Native archive CRC/hash checks remain
+enabled; these local checks do not authenticate the publisher. Legacy content-keyed
+journals are not reused; use a fresh destination for the first run with this build.
+Each task writes a private bounded JSONL log; failure to create or write it fails
+the task. See [protocol, limits, and custom client example](CPP/7zip/Bundles/WfmHelper/README.md#optional-extraction-controls-and-logs).
 
 ## Usage
 

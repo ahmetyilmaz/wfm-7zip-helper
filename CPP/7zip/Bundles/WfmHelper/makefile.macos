@@ -1,0 +1,52 @@
+PROG := wfm-7zip-helper-macos
+.DEFAULT_GOAL := all
+BUILD_DIR := _o_macos
+SOURCES := Main.cpp WfmProtocol.cpp WfmOptions.cpp
+OBJECTS := $(SOURCES:%.cpp=$(BUILD_DIR)/%.o)
+include EngineObjects.mk
+include UnrarObjects.mk
+OBJECTS += $(ENGINE_OBJECTS)
+
+CC ?= cc
+CXX ?= c++
+STRIP ?= strip
+CPPFLAGS := -I. -DZ7_EXTRACT_ONLY=1
+CFLAGS := -Os -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread -MMD -MP
+CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti
+ENGINE_CXXFLAGS := $(CFLAGS) -fno-rtti
+LDFLAGS := -pthread -Wl,-dead_strip
+LDLIBS :=
+
+.PHONY: all clean test-split
+
+all: $(PROG)
+
+test-split: $(BUILD_DIR)/Split7zTestRunner
+	python3 ../../../../work-logs/test_split7z.py --engine $< $(if $(TEST_RECORDS),--records $(TEST_RECORDS))
+
+$(BUILD_DIR)/Split7zTestRunner: ../../../../work-logs/split7z_engine_runner.cpp WfmEngine.h $(ENGINE_OBJECTS)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -Wl,--wrap=fstatvfs -Wl,--wrap=fchmod $< $(ENGINE_OBJECTS) -o $@
+
+$(BUILD_DIR)/engine/WfmEngine.o $(BUILD_DIR)/engine/WfmReadAhead.o: WfmReadAhead.h
+$(OBJECTS): makefile.macos EngineObjects.mk
+
+-include $(wildcard $(OBJECTS:.o=.d))
+
+$(PROG): $(OBJECTS)
+	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(STRIP) $@
+
+$(BUILD_DIR)/%.o: %.cpp WfmProtocol.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/engine/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/engine/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf $(BUILD_DIR) $(PROG)

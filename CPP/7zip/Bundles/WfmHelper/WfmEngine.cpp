@@ -1,4 +1,5 @@
 #include "WfmEngine.h"
+#include "WfmThreads.h"
 #include "WfmReadAhead.h"
 #include "WfmUnrar.h"
 
@@ -6,6 +7,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <set>
+#include <string>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +28,7 @@
 #include "../../Common/StreamUtils.h"
 #include "../../IPassword.h"
 #include "../../UI/Common/LoadCodecs.h"
+#include "WfmPs5Fs.h"
 
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
@@ -78,6 +82,54 @@ static bool Utf8ToUnicode(const char *src, UString &dest)
   return ConvertUTF8ToUnicode(value, dest);
 }
 
+// Missing sidecars leave the original password-required behavior unchanged.
+// Bound the entire file, not just its first line; never include its data in errors.
+static bool LoadPasswordSidecar(const char *source, UString &password)
+{
+  std::string path(source);
+  const size_t slash = path.find_last_of('/');
+  const size_t dot = path.find_last_of('.');
+  if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+    path.erase(dot);
+  path += ".txt";
+  struct stat before;
+  if (lstat(path.c_str(), &before) != 0) return errno == ENOENT;
+  if (!S_ISREG(before.st_mode) || before.st_size < 0 || before.st_size > 4096)
+    return false;
+  const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct stat opened;
+  bool valid = fstat(fd, &opened) == 0 && S_ISREG(opened.st_mode) &&
+      before.st_dev == opened.st_dev && before.st_ino == opened.st_ino &&
+      opened.st_size >= 0 && opened.st_size <= 4096;
+  char data[4097];
+  size_t size = 0;
+  while (valid && size < sizeof(data))
+  {
+    ssize_t n = read(fd, data + size, sizeof(data) - size);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) { valid = false; break; }
+    if (!n) break;
+    size += (size_t)n;
+  }
+  close(fd);
+  valid = valid && size <= 4096 && !memchr(data, 0, size);
+  if (valid)
+  {
+    size_t end = 0;
+    while (end < size && data[end] != '\r' && data[end] != '\n') ++end;
+    data[end] = 0;
+    valid = Utf8ToUnicode(data, password);
+    AString roundTrip;
+    ConvertUnicodeToUTF8(password, roundTrip);
+    valid = valid && roundTrip.Len() == end && !memcmp(roundTrip.Ptr(), data, end);
+  }
+  // Best-effort clearing of the temporary raw password buffer.
+  volatile char *clear = data;
+  for (size_t i = 0; i < sizeof(data); ++i) clear[i] = 0;
+  return valid;
+}
+
 static bool NormalizeMemberPath(const UString &path, AString &normalized)
 {
   AString utf8;
@@ -107,6 +159,11 @@ static bool NormalizeMemberPath(const UString &path, AString &normalized)
       component += c;
     }
   }
+  // Reserve the checkpoint directory at the extraction root for engine state.
+  if (normalized == ".wfm-state" ||
+      (normalized.Len() > 11 &&
+       memcmp(normalized.Ptr(), ".wfm-state/", 11) == 0))
+    return false;
   return !normalized.IsEmpty() && normalized.Len() < 4096;
 }
 
@@ -282,6 +339,7 @@ public:
   explicit WfmScopedFd(int fd = -1): _fd(fd) {}
   ~WfmScopedFd() { if (_fd >= 0) close(_fd); }
   int Get() const { return _fd; }
+  void Reset(int fd) { if (_fd >= 0) close(_fd); _fd = fd; }
 };
 
 static const size_t kWfmWriteBufferSize = (size_t)1 << 22;
@@ -305,6 +363,9 @@ static int WriteAll(int fd, const Byte *data, size_t size)
   return 0;
 }
 
+#include "WfmCheckpoint.h"
+#include "WfmPublish.h"
+
 class WfmOutStream Z7_final: public ISequentialOutStream, public CMyUnknownImp
 {
   Z7_COM_UNKNOWN_IMP_1(ISequentialOutStream)
@@ -314,6 +375,8 @@ class WfmOutStream Z7_final: public ISequentialOutStream, public CMyUnknownImp
   char _tempName[96];
   char _finalName[256];
   bool _committed;
+  CSha256 _sha; // Digest accepted output bytes without rereading the file.
+  bool _overwrite;
   bool _noSpace;
   bool _writeError;
   // The producer fills _buffer while the worker owns _writeBuffer.
@@ -334,14 +397,15 @@ class WfmOutStream Z7_final: public ISequentialOutStream, public CMyUnknownImp
 public:
   WfmOutStream(int fd, int parentFd, const char *tempName,
       const char *finalName, const WfmEngineCallbacks *callbacks,
-      bool buffered):
-      _fd(fd), _parentFd(parentFd), _committed(false),
+      bool buffered, bool overwrite):
+      _fd(fd), _parentFd(parentFd), _committed(false), _overwrite(overwrite),
       _noSpace(false), _writeError(false),
       _buffer(buffered ? (Byte *)malloc(kWfmWriteBufferSize) : NULL),
       _writeBuffer(_buffer ? (Byte *)malloc(kWfmWriteBufferSize) : NULL),
       _bufferSize(0), _pendingSize(0), _pending(false), _writing(false),
       _stop(false), _async(false), _hasMTime(false), _callbacks(callbacks)
   {
+    Sha256_Init(&_sha);
     snprintf(_tempName, sizeof(_tempName), "%s", tempName);
     snprintf(_finalName, sizeof(_finalName), "%s", finalName);
     if (_writeBuffer)
@@ -371,6 +435,7 @@ public:
     if (!_committed && _parentFd >= 0) unlinkat(_parentFd, _tempName, 0);
     if (_parentFd >= 0) close(_parentFd);
   }
+  std::string VerifiedDigest;
   bool Commit()
   {
     // All accepted bytes must finish writing before publishing this member.
@@ -389,11 +454,24 @@ public:
         times[1] = _mTime;
         if (SetFdTimes(_fd, times) != 0) return false;
       }
+      Byte digest[32];
+      Sha256_Final(&_sha, digest);
+      static const char hex[] = "0123456789abcdef";
+      for (unsigned i = 0; i < sizeof(digest); ++i) {
+        VerifiedDigest += hex[digest[i] >> 4];
+        VerifiedDigest += hex[digest[i] & 15];
+      }
       close(_fd);
       _fd = -1;
     }
-    if (renameat(_parentFd, _tempName, _parentFd, _finalName) != 0)
-      return false;
+    if (_overwrite)
+    {
+      if (renameat(_parentFd, _tempName, _parentFd, _finalName) != 0) return false;
+    }
+    else
+    {
+      if (!WfmPublishNoReplace(_parentFd, _tempName, _finalName)) return false;
+    }
     _committed = true;
     return true;
   }
@@ -526,14 +604,14 @@ static WfmOutStream *CreateOutputStreamAt(int rootFd, const AString &member,
     const unsigned long value = __sync_add_and_fetch(&counter, 1);
     snprintf(temp, sizeof(temp), ".wfm-part-%lx-%lx", (unsigned long)getpid(),
         value);
-    fd = openat(parent, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0700);
+    fd = openat(parent, temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0700);
   }
   if (fd < 0)
   {
     close(parent);
     return NULL;
   }
-  return new WfmOutStream(fd, parent, temp, name, callbacks, buffered);
+  return new WfmOutStream(fd, parent, temp, name, callbacks, buffered, overwrite);
 }
 
 Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
@@ -555,6 +633,7 @@ Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
       _bufferSize += count;
       accepted += (UInt32)count;
     }
+    Sha256_Update(&_sha, (const Byte *)data, accepted);
     if (processedSize) *processedSize = accepted;
     return S_OK;
   }
@@ -564,8 +643,49 @@ Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
     if (error == ENOSPC || error == EDQUOT) _noSpace = true;
     return E_FAIL;
   }
+  Sha256_Update(&_sha, (const Byte *)data, size);
   if (processedSize) *processedSize = size;
   return S_OK;
+}
+
+// This descriptor pins the inode, not its contents. Concurrent writes are
+// unsupported; checkpoint metadata checks detect ordinary changes before each output commit.
+class WfmPinnedInStream Z7_final: public IInStream, public IStreamGetSize, public CMyUnknownImp
+{
+  Z7_COM_UNKNOWN_IMP_3(IInStream, ISequentialInStream, IStreamGetSize)
+  Z7_IFACE_COM7_IMP(ISequentialInStream)
+  Z7_IFACE_COM7_IMP(IInStream)
+  Z7_IFACE_COM7_IMP(IStreamGetSize)
+  int _fd;
+  UInt64 _pos;
+public:
+  explicit WfmPinnedInStream(const char *path): _fd(open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)), _pos(0) {}
+  ~WfmPinnedInStream() { if (_fd >= 0) close(_fd); }
+  int DuplicateFd() const { return _fd < 0 ? -1 : dup(_fd); }
+};
+Z7_COM7F_IMF(WfmPinnedInStream::Read(void *data, UInt32 size, UInt32 *processedSize))
+{
+  if (processedSize) *processedSize = 0;
+  if (_fd < 0 || _pos > (UInt64)INT64_MAX) return E_FAIL;
+  ssize_t n; do { n = pread(_fd, data, size, (off_t)_pos); } while (n < 0 && errno == EINTR);
+  if (n < 0) return E_FAIL;
+  _pos += (UInt64)n; if (processedSize) *processedSize = (UInt32)n; return S_OK;
+}
+Z7_COM7F_IMF(WfmPinnedInStream::Seek(Int64 offset, UInt32 origin, UInt64 *newPosition))
+{
+  UInt64 base = 0;
+  if (origin == STREAM_SEEK_CUR) base = _pos;
+  else if (origin == STREAM_SEEK_END) { struct stat st; if (fstat(_fd, &st) || st.st_size < 0) return E_FAIL; base = (UInt64)st.st_size; }
+  else if (origin != STREAM_SEEK_SET) return E_FAIL;
+  if (base > (UInt64)INT64_MAX || (offset < 0 && (UInt64)(-(offset + 1)) + 1 > base) ||
+      (offset > 0 && (UInt64)offset > (UInt64)INT64_MAX - base)) return E_FAIL;
+  _pos = offset < 0 ? base - ((UInt64)(-(offset + 1)) + 1) : base + (UInt64)offset;
+  if (newPosition) *newPosition = _pos; return S_OK;
+}
+Z7_COM7F_IMF(WfmPinnedInStream::GetSize(UInt64 *size))
+{
+  struct stat st; if (fstat(_fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) return E_FAIL;
+  *size = (UInt64)st.st_size; return S_OK;
 }
 
 class WfmOpenCallback Z7_final:
@@ -582,9 +702,11 @@ public:
   AString SourceDirectory;
   AString MissingVolume;
   bool PasswordRequested;
+  unsigned VolumeRequests;
+  bool RejectVolumes;
   const WfmEngineCallbacks *Callbacks;
   explicit WfmOpenCallback(const WfmEngineCallbacks *callbacks):
-      PasswordRequested(false), Callbacks(callbacks) {}
+      PasswordRequested(false), VolumeRequests(0), RejectVolumes(false), Callbacks(callbacks) {}
 };
 
 Z7_COM7F_IMF(WfmOpenCallback::SetTotal(const UInt64 *, const UInt64 *))
@@ -602,6 +724,8 @@ Z7_COM7F_IMF(WfmOpenCallback::GetStream(const wchar_t *name,
     IInStream **inStream))
 {
   *inStream = NULL;
+  ++VolumeRequests;
+  if (RejectVolumes) return E_ABORT;
   UString nameU(name);
   AString nameUtf8;
   ConvertUnicodeToUTF8(nameU, nameUtf8);
@@ -700,6 +824,10 @@ class WfmExtractCallback Z7_final:
   WfmOutStream *_streamSpec;
   int _rootFd;
   const WfmEngineCallbacks *_callbacks;
+  const WfmEngineOptions *_options;
+  WfmCheckpoint *_checkpoint;
+  WfmOpenCallback *_openCallback;
+  AString _currentEntry;
   bool _overwrite;
   bool _spaceChecked;
   AString _defaultName;
@@ -718,10 +846,11 @@ public:
   Int32 OperationResult;
   WfmExtractCallback(IInArchive *archive, const char *source,
       int rootFd, bool overwrite, UInt64 packSize,
-      const WfmEngineCallbacks *callbacks):
+      const WfmEngineCallbacks *callbacks, const WfmEngineOptions *options,
+      WfmCheckpoint *checkpoint, WfmOpenCallback *openCallback):
       _archive(archive), _streamSpec(NULL),
       _rootFd(openat(rootFd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)),
-      _callbacks(callbacks), _overwrite(overwrite), _spaceChecked(false),
+      _callbacks(callbacks), _options(options), _checkpoint(checkpoint), _openCallback(openCallback), _overwrite(overwrite), _spaceChecked(false),
       _defaultName(strrchr(source, '/') ? strrchr(source, '/') + 1 : source),
       _progressDone(0), _progressTotal(packSize),
       PasswordRequested(false), UnsafePath(false), OverwriteRequired(false),
@@ -759,6 +888,9 @@ public:
   ~WfmExtractCallback() { if (_rootFd >= 0) close(_rootFd); }
   void AbortCurrentOutput()
   {
+    if (!_currentEntry.IsEmpty() && _options && _options->entryEvent)
+      _options->entryEvent(_options->entryContext, _currentEntry.Ptr(), WFM_ENTRY_FAILED);
+    _currentEntry.Empty();
     _stream.Release();
     _streamSpec = NULL;
     _topDirectories.Clear();
@@ -816,13 +948,28 @@ Z7_COM7F_IMF(WfmExtractCallback::GetStream(UInt32 index,
   RINOK(GetMemberPath(_archive, index, _defaultName, normalized, validPath))
   if (!validPath)
   {
+    if (_options && _options->entryEvent) {
+      NWindows::NCOM::CPropVariant raw;
+      AString label("<invalid-path>");
+      if (_archive->GetProperty(index, kpidPath, &raw) == S_OK && raw.vt == VT_BSTR)
+        ConvertUnicodeToUTF8(UString(raw.bstrVal), label);
+      _options->entryEvent(_options->entryContext, label.Ptr(), WFM_ENTRY_FAILED);
+    }
     UnsafePath = true;
     return E_ABORT;
   }
-  if (MemberIsSkippedNode(_archive, index)) return S_OK;
+  if (MemberIsSkippedNode(_archive, index))
+  {
+    if (_options && _options->entryEvent)
+      _options->entryEvent(_options->entryContext, normalized.Ptr(), WFM_ENTRY_SKIPPED);
+    return S_OK;
+  }
   if (_callbacks && _callbacks->setCurrentFile)
     _callbacks->setCurrentFile(_callbacks->context, normalized.Ptr());
   if (askExtractMode != NArchive::NExtract::NAskMode::kExtract) return S_OK;
+  _currentEntry = normalized;
+  if (_options && _options->entryEvent)
+    _options->entryEvent(_options->entryContext, normalized.Ptr(), WFM_ENTRY_STARTED);
 
   bool isDir;
   RINOK(GetMemberIsDirectory(_archive, index, isDir))
@@ -849,12 +996,28 @@ Z7_COM7F_IMF(WfmExtractCallback::GetStream(UInt32 index,
         &unsafe);
     if (fd < 0)
     {
-      if (unsafe) return S_OK;
+      if (unsafe) {
+        if (_options && _options->entryEvent) _options->entryEvent(_options->entryContext, normalized.Ptr(), WFM_ENTRY_SKIPPED);
+        _currentEntry.Empty(); return S_OK;
+      }
       IoError = true;
       return E_ABORT;
     }
     close(fd);
     return S_OK;
+  }
+  if (_checkpoint && _checkpoint->Persistent())
+  {
+    const int verified = _checkpoint->Verify(normalized.Ptr(), _options);
+    if (verified < 0) { OverwriteRequired = true; return E_ABORT; }
+    if (verified > 0)
+    {
+      _checkpoint->selected.insert(normalized.Ptr());
+      if (_options && _options->entryEvent)
+        _options->entryEvent(_options->entryContext, normalized.Ptr(), WFM_ENTRY_SKIPPED);
+      _currentEntry.Empty();
+      return S_OK;
+    }
   }
   NWindows::NCOM::CPropVariant sizeProp;
   struct statvfs space;
@@ -873,7 +1036,10 @@ Z7_COM7F_IMF(WfmExtractCallback::GetStream(UInt32 index,
       &OverwriteRequired, &unsafe);
   if (!streamSpec)
   {
-    if (unsafe) return S_OK;
+    if (unsafe) {
+      if (_options && _options->entryEvent) _options->entryEvent(_options->entryContext, normalized.Ptr(), WFM_ENTRY_SKIPPED);
+      _currentEntry.Empty(); return S_OK;
+    }
     IoError = true;
     return E_ABORT;
   }
@@ -893,11 +1059,18 @@ Z7_COM7F_IMF(WfmExtractCallback::SetOperationResult(Int32 result))
 {
   if (result == NArchive::NExtract::NOperationResult::kOK && _streamSpec)
   {
-    if (!_streamSpec->Commit()) IoError = true;
+    if (_checkpoint && ((_checkpoint->Persistent() && _openCallback->VolumeRequests) || !_checkpoint->SourceUnchanged())) IoError = true;
+    else if (!_streamSpec->Commit()) IoError = true;
+    else if (_checkpoint && !_checkpoint->Record(_currentEntry.Ptr(), _streamSpec->VerifiedDigest)) IoError = true;
   }
   else if (result != NArchive::NExtract::NOperationResult::kOK)
     OperationResult = result;
   if (_streamSpec && _streamSpec->NoSpace()) NoSpace = true;
+  if (!_currentEntry.IsEmpty() && _options && _options->entryEvent)
+    _options->entryEvent(_options->entryContext, _currentEntry.Ptr(),
+        result == NArchive::NExtract::NOperationResult::kOK && !IoError ?
+        WFM_ENTRY_COMPLETED : WFM_ENTRY_FAILED);
+  _currentEntry.Empty();
   _stream.Release();
   _streamSpec = NULL;
   return (IoError || OverwriteRequired) ? E_ABORT : S_OK;
@@ -912,10 +1085,13 @@ Z7_COM7F_IMF(WfmExtractCallback::CryptoGetTextPassword(BSTR *password))
 
 static bool InspectArchiveItems(IInArchive *archive, int rootFd,
     const AString &defaultName, const WfmEngineCallbacks *callbacks,
-    AString &conflicts, UInt64 &unpackSize, bool &unpackSizeDefined)
+    AString &conflicts, UInt64 &unpackSize, bool &unpackSizeDefined,
+    bool &duplicatePath, const WfmEngineOptions *options)
 {
   UInt32 numItems = 0;
   CObjectVector<AString> names;
+  std::set<std::string> memberPaths;
+  duplicatePath = false;
   unpackSize = 0;
   unpackSizeDefined = true;
   if (archive->GetNumberOfItems(&numItems) != S_OK)
@@ -928,9 +1104,20 @@ static bool InspectArchiveItems(IInArchive *archive, int rootFd,
     if (IsCanceled(callbacks)) return false;
     AString path;
     bool validPath;
-    if (GetMemberPath(archive, i, defaultName, path, validPath) != S_OK ||
-        !validPath || MemberIsSkippedNode(archive, i))
+    if (GetMemberPath(archive, i, defaultName, path, validPath) != S_OK || !validPath) {
+      if (options && options->entryEvent) {
+        NWindows::NCOM::CPropVariant raw;
+        AString label("<invalid-path>");
+        if (archive->GetProperty(i, kpidPath, &raw) == S_OK && raw.vt == VT_BSTR)
+          ConvertUnicodeToUTF8(UString(raw.bstrVal), label);
+        options->entryEvent(options->entryContext, label.Ptr(), WFM_ENTRY_DISCOVERED);
+      }
       continue;
+    }
+    if (options && options->entryEvent)
+      options->entryEvent(options->entryContext, path.Ptr(), WFM_ENTRY_DISCOVERED);
+    if (!memberPaths.insert(path.Ptr()).second) duplicatePath = true;
+    if (MemberIsSkippedNode(archive, i)) continue;
     const int slash = path.Find('/');
     bool itemIsDirectory = false;
     if (GetMemberIsDirectory(archive, i, itemIsDirectory) != S_OK)
@@ -973,7 +1160,7 @@ static bool InspectArchiveItems(IInArchive *archive, int rootFd,
 
 static HRESULT OpenWithRegisteredFormats(CCodecs &codecs,
     const UString &source, int preferredFormat,
-    WfmOpenCallback *openSpec, CMyComPtr<IInArchive> &archive, bool &unrarBackend)
+    WfmOpenCallback *openSpec, CMyComPtr<IInArchive> &archive, bool &unrarBackend, IInStream *pinned, unsigned threads)
 {
   const unsigned count = codecs.Formats.Size();
   for (unsigned pass = 0; pass <= count + 1; ++pass)
@@ -982,6 +1169,7 @@ static HRESULT OpenWithRegisteredFormats(CCodecs &codecs,
     // RAR signatures (a ZIP can itself contain a stored RAR member).
     if (pass == 1)
     {
+      if (pinned) continue;
       CMyComPtr<IInArchive> rar = WfmCreateUnrarArchive(source, openSpec->Callbacks);
       const HRESULT rarResult = rar->Open(NULL, NULL, openSpec);
       if (rarResult == S_OK)
@@ -1002,10 +1190,20 @@ static HRESULT OpenWithRegisteredFormats(CCodecs &codecs,
     if (codecs.CreateInArchive((unsigned)formatIndex, candidate) != S_OK ||
         !candidate)
       continue;
-    CInFileStream *fileSpec = new CInFileStream;
-    CMyComPtr<IInStream> file = fileSpec;
-    if (!fileSpec->Open(us2fs(source))) return E_FAIL;
-    file = new WfmReadAheadStream(file);
+    CMyComPtr<ISetProperties> threadProperties;
+    if (candidate->QueryInterface(IID_ISetProperties, (void **)&threadProperties) == S_OK && threadProperties) {
+      const wchar_t *names[] = { L"mt" };
+      NWindows::NCOM::CPropVariant value((UInt32)threads);
+      RINOK(threadProperties->SetProperties(names, &value, 1))
+    }
+    CMyComPtr<IInStream> file;
+    if (pinned) { file = pinned; RINOK(file->Seek(0, STREAM_SEEK_SET, NULL)) }
+    else {
+      CInFileStream *fileSpec = new CInFileStream;
+      file = fileSpec;
+      if (!fileSpec->Open(us2fs(source))) return E_FAIL;
+      file = new WfmReadAheadStream(file);
+    }
     const UInt64 scanSize = 1 << 23;
     openSpec->PasswordRequested = false;
     openSpec->MissingVolume.Empty();
@@ -1024,7 +1222,7 @@ static HRESULT OpenWithRegisteredFormats(CCodecs &codecs,
 }
 
 static HRESULT OpenSplit7z(CCodecs &codecs, WfmOpenCallback *openSpec,
-    CMyComPtr<IInArchive> &archive, bool &recognized, UInt64 &packSize)
+    CMyComPtr<IInArchive> &archive, bool &recognized, UInt64 &packSize, unsigned threads)
 {
   CMyComPtr<IInArchiveGetStream> getStream;
   RINOK(archive->QueryInterface(IID_IInArchiveGetStream, (void **)&getStream))
@@ -1046,6 +1244,12 @@ static HRESULT OpenSplit7z(CCodecs &codecs, WfmOpenCallback *openSpec,
   CMyComPtr<IInArchive> inner;
   RINOK(codecs.CreateInArchive((unsigned)format, inner))
   if (!inner) return E_FAIL;
+  CMyComPtr<ISetProperties> properties;
+  if (inner->QueryInterface(IID_ISetProperties, (void **)&properties)==S_OK && properties) {
+    const wchar_t *names[] = {L"mt"};
+    NWindows::NCOM::CPropVariant value((UInt32)threads);
+    RINOK(properties->SetProperties(names,&value,1))
+  }
   openSpec->PasswordRequested = false;
   openSpec->MissingVolume.Empty(); // Split's final probe denotes normal EOF.
   openSpec->ArchiveName.DeleteFrom(openSpec->ArchiveName.Len() - 4);
@@ -1064,15 +1268,35 @@ static HRESULT OpenSplit7z(CCodecs &codecs, WfmOpenCallback *openSpec,
   return S_OK;
 }
 
-int WfmEngineExtract(const char *source, const char *destination,
+int WfmEngineExtractWithOptions(const char *source, const char *destination,
     const char *password, bool overwrite,
-    const WfmEngineCallbacks *callbacks,
+    const WfmEngineCallbacks *callbacks, const WfmEngineOptions *options,
     char *message, unsigned int messageSize)
 {
+  if (options && options->numThreads > 32)
+  {
+    SetMessage(message, messageSize, "Thread count must be 1..32");
+    return WFM_ENGINE_IO_ERROR;
+  }
   WfmReadAheadScope readAhead;
   try
   {
+    WfmEngineOptions effective = {};
+    if (options) effective = *options;
+    else effective.continueExtraction = true;
+    if (effective.continueExtraction && !(EndsWithNoCase(source, ".7z") || EndsWithNoCase(source, ".zip"))) {
+      effective.continueExtraction = false;
+      if(effective.entryEvent)effective.entryEvent(effective.entryContext, source, WFM_ENTRY_CONTINUE_FALLBACK);
+    }
+    if (!effective.numThreads) effective.numThreads = WfmDefaultThreads();
+    options = &effective;
+    const bool continuing = options->continueExtraction;
     const bool splitContainer = EndsWithNoCase(source, ".001");
+    if (continuing && splitContainer)
+    {
+      SetMessage(message, messageSize, "Safe continuation does not support split archives");
+      return WFM_ENGINE_UNSUPPORTED_FORMAT;
+    }
     if (splitContainer)
     {
       AString next(source);
@@ -1087,11 +1311,30 @@ int WfmEngineExtract(const char *source, const char *destination,
     }
     UString sourceU;
     UString passwordU;
+    if ((!password || !password[0]) && !LoadPasswordSidecar(source, passwordU))
+    {
+      SetMessage(message, messageSize, "Cannot read valid password sidecar (regular UTF-8 file, maximum 4096 bytes)");
+      return WFM_ENGINE_IO_ERROR;
+    }
     if (!Utf8ToUnicode(source, sourceU) ||
-        (password[0] && !Utf8ToUnicode(password, passwordU)))
+        (password && password[0] && !Utf8ToUnicode(password, passwordU)))
     {
       SetMessage(message, messageSize, "Path or password is not valid UTF-8");
       return WFM_ENGINE_IO_ERROR;
+    }
+    CMyComPtr<IInStream> pinned;
+    WfmPinnedInStream *pinnedSpec = NULL;
+    WfmScopedFd rootFd;
+    WfmCheckpoint checkpoint;
+    if (continuing)
+    {
+      pinnedSpec = new WfmPinnedInStream(source); pinned = pinnedSpec;
+      WfmScopedFd sourceFd(pinnedSpec->DuplicateFd());
+      if (sourceFd.Get() < 0) { SetMessage(message, messageSize, "Cannot open continuation source"); return WFM_ENGINE_IO_ERROR; }
+      bool unsafe = false;
+      rootFd.Reset(OpenRootDirectory(destination, &unsafe));
+      if (rootFd.Get() < 0) { SetMessage(message, messageSize, "Cannot create extraction directory"); return unsafe ? WFM_ENGINE_UNSAFE_PATH : WFM_ENGINE_IO_ERROR; }
+      if (!checkpoint.Init(rootFd.Get(), sourceFd.Get(), callbacks, options ? options->diagnostics : NULL)) { SetMessage(message, messageSize, "Cannot initialize safe continuation"); return IsCanceled(callbacks) ? WFM_ENGINE_CANCELED : WFM_ENGINE_IO_ERROR; }
     }
     CCodecs codecs;
     if (codecs.Load() != S_OK)
@@ -1104,6 +1347,7 @@ int WfmEngineExtract(const char *source, const char *destination,
     WfmOpenCallback *openSpec = new WfmOpenCallback(callbacks);
     CMyComPtr<IArchiveOpenCallback> openCallback = openSpec;
     openSpec->Password = passwordU;
+    openSpec->RejectVolumes = continuing;
     {
       const char *slash = strrchr(source, '/');
       AString name(slash ? slash + 1 : source);
@@ -1117,11 +1361,19 @@ int WfmEngineExtract(const char *source, const char *destination,
     }
     bool unrarBackend = false;
     HRESULT result = OpenWithRegisteredFormats(codecs, sourceU,
-        preferredFormat, openSpec, archive, unrarBackend);
+        preferredFormat, openSpec, archive, unrarBackend, pinned,
+        options && options->numThreads ? options->numThreads : WfmDefaultThreads());
     bool split7z = false;
     UInt64 splitPackSize = 0;
     if (result == S_OK && splitContainer)
-      result = OpenSplit7z(codecs, openSpec, archive, split7z, splitPackSize);
+      result = OpenSplit7z(codecs, openSpec, archive, split7z, splitPackSize, effective.numThreads);
+    if (continuing && (unrarBackend || openSpec->VolumeRequests))
+    {
+      if (archive) archive->Close();
+      effective.continueExtraction = false;
+      if(effective.entryEvent)effective.entryEvent(effective.entryContext, source, WFM_ENTRY_CONTINUE_FALLBACK);
+      return WfmEngineExtractWithOptions(source, destination, password, overwrite, callbacks, &effective, message, messageSize);
+    }
     if (result != S_OK)
     {
       if (IsCanceled(callbacks)) return WFM_ENGINE_CANCELED;
@@ -1132,7 +1384,7 @@ int WfmEngineExtract(const char *source, const char *destination,
       }
       if (openSpec->PasswordRequested)
       {
-        if (!password[0])
+        if (passwordU.IsEmpty())
         {
           SetMessage(message, messageSize, "Archive password is required");
           return WFM_ENGINE_PASSWORD_REQUIRED;
@@ -1151,8 +1403,23 @@ int WfmEngineExtract(const char *source, const char *destination,
           WFM_ENGINE_UNSUPPORTED_FORMAT;
     }
 
+    if (options && options->numThreads)
+    {
+      CMyComPtr<ISetProperties> properties;
+      if (archive->QueryInterface(IID_ISetProperties, (void **)&properties) == S_OK && properties)
+      {
+        const wchar_t *names[] = { L"mt" };
+        NWindows::NCOM::CPropVariant value((UInt32)options->numThreads);
+        if (properties->SetProperties(names, &value, 1) != S_OK)
+        {
+          archive->Close();
+          SetMessage(message, messageSize, "Archive handler rejected thread limit");
+          return WFM_ENGINE_IO_ERROR;
+        }
+      }
+    }
     bool unsafeRoot = false;
-    WfmScopedFd rootFd(OpenRootDirectory(destination, &unsafeRoot));
+    if (!continuing) rootFd.Reset(OpenRootDirectory(destination, &unsafeRoot));
     if (rootFd.Get() < 0)
     {
       if (unsafeRoot)
@@ -1163,8 +1430,16 @@ int WfmEngineExtract(const char *source, const char *destination,
       return unsafeRoot ? WFM_ENGINE_UNSAFE_PATH : WFM_ENGINE_IO_ERROR;
     }
 
+    if (!continuing) checkpoint.InitMemory(rootFd.Get(), callbacks, options ? options->diagnostics : NULL);
     const bool compoundTar = IsCompoundTarSource(source);
     const bool recursiveContainer = compoundTar || (splitContainer && !split7z);
+    if (continuing && recursiveContainer)
+    {
+      archive->Close();
+      SetMessage(message, messageSize, "Safe continuation does not support recursive archives");
+      return WFM_ENGINE_UNSUPPORTED_FORMAT;
+    }
+    if (continuing) overwrite = false;
     WfmEngineCallbacks stageCallbacks;
     const WfmEngineCallbacks *extractCallbacks = callbacks;
     if (recursiveContainer && callbacks)
@@ -1175,28 +1450,36 @@ int WfmEngineExtract(const char *source, const char *destination,
       extractCallbacks = &stageCallbacks;
     }
     struct stat sourceStat;
+    WfmScopedFd sizeFd(continuing ? pinnedSpec->DuplicateFd() : -1);
     const UInt64 packSize = split7z ? splitPackSize :
-        (stat(source, &sourceStat) == 0 && sourceStat.st_size > 0 ?
+        ((continuing ? fstat(sizeFd.Get(), &sourceStat) : stat(source, &sourceStat)) == 0 && sourceStat.st_size > 0 ?
         (UInt64)sourceStat.st_size : 0);
     AString logicalSource(source);
     if (split7z) logicalSource.DeleteFrom(logicalSource.Len() - 4);
     WfmExtractCallback *extractSpec = new WfmExtractCallback(archive,
-        logicalSource.Ptr(), rootFd.Get(), overwrite, packSize, extractCallbacks);
+        logicalSource.Ptr(), rootFd.Get(), overwrite, packSize, extractCallbacks, options, &checkpoint, openSpec);
     CMyComPtr<IArchiveExtractCallback> extractCallback = extractSpec;
     extractSpec->Password = passwordU;
     AString conflicts;
     UInt64 unpackSize;
     bool unpackSizeDefined;
+    bool duplicatePath;
     const bool hasConflict = InspectArchiveItems(archive, rootFd.Get(),
         extractSpec->DefaultName(), callbacks, conflicts, unpackSize,
-        unpackSizeDefined);
+        unpackSizeDefined, duplicatePath, options);
     if (IsCanceled(callbacks))
     {
       archive->Close();
       return WFM_ENGINE_CANCELED;
     }
+    if (duplicatePath)
+    {
+      archive->Close();
+      SetMessage(message, messageSize, "Archive contains duplicate normalized paths");
+      return WFM_ENGINE_UNSAFE_PATH;
+    }
     struct statvfs space;
-    if (unpackSizeDefined && unpackSize &&
+    if (!continuing && unpackSizeDefined && unpackSize &&
         fstatvfs(rootFd.Get(), &space) == 0)
     {
       if (unpackSize > (UInt64)space.f_bavail * space.f_frsize)
@@ -1207,21 +1490,37 @@ int WfmEngineExtract(const char *source, const char *destination,
       }
       extractSpec->SetSpaceChecked();
     }
-    if (!overwrite && hasConflict)
+    if (!overwrite && hasConflict && !continuing)
     {
       archive->Close();
       SetMessage(message, messageSize, conflicts.Ptr());
       return WFM_ENGINE_OVERWRITE_REQUIRED;
     }
+    // Track every regular archive output, not only streams the handler visits.
+    UInt32 memberCount = 0;
+    if (archive->GetNumberOfItems(&memberCount) != S_OK) return WFM_ENGINE_DATA_ERROR;
+    for (UInt32 i=0; i<memberCount; ++i) {
+      if (MemberIsSkippedNode(archive, i)) continue;
+      bool directory=false, valid=false; AString path;
+      if (GetMemberIsDirectory(archive,i,directory)!=S_OK ||
+          GetMemberPath(archive,i,extractSpec->DefaultName(),path,valid)!=S_OK || !valid)
+        return WFM_ENGINE_UNSAFE_PATH;
+      if (!directory) checkpoint.selected.insert(path.Ptr());
+    }
     readAhead.BeginExtract();
     result = archive->Extract(NULL, (UInt32)(Int32)-1, false, extractCallback);
     archive->Close();
+    if (continuing && openSpec->VolumeRequests) {
+      extractSpec->AbortCurrentOutput();
+      SetMessage(message, messageSize, "Safe continuation does not support multiple volumes");
+      return WFM_ENGINE_UNSUPPORTED_FORMAT;
+    }
     if (extractSpec->CurrentStreamNoSpace()) extractSpec->NoSpace = true;
     const bool canceled = IsCanceled(callbacks);
     const bool extractionFailed = canceled || extractSpec->UnsafePath ||
         extractSpec->OverwriteRequired || extractSpec->NoSpace ||
         extractSpec->IoError ||
-        (extractSpec->PasswordRequested && !password[0]) || result != S_OK ||
+        (extractSpec->PasswordRequested && passwordU.IsEmpty()) || result != S_OK ||
         extractSpec->OperationResult != NArchive::NExtract::NOperationResult::kOK;
     if (extractionFailed) extractSpec->AbortCurrentOutput();
     if (canceled) return WFM_ENGINE_CANCELED;
@@ -1253,7 +1552,7 @@ int WfmEngineExtract(const char *source, const char *destination,
       SetMessage(message, messageSize, "Cannot create extracted file");
       return WFM_ENGINE_IO_ERROR;
     }
-    if (extractSpec->PasswordRequested && !password[0])
+    if (extractSpec->PasswordRequested && passwordU.IsEmpty())
     {
       SetMessage(message, messageSize, "Archive password is required");
       return WFM_ENGINE_PASSWORD_REQUIRED;
@@ -1267,6 +1566,12 @@ int WfmEngineExtract(const char *source, const char *destination,
       return extractSpec->PasswordRequested ? WFM_ENGINE_BAD_PASSWORD :
           WFM_ENGINE_DATA_ERROR;
     }
+    // Require every regular member to have been committed or verified/skipped
+    // this invocation. This is bookkeeping only: no post-extraction rereads.
+    if (!checkpoint.OutputsCompleted()) {
+      SetMessage(message, messageSize, "Archive did not complete all regular outputs");
+      return WFM_ENGINE_DATA_ERROR;
+    }
     if (compoundTar)
     {
       char nested[4096];
@@ -1274,8 +1579,8 @@ int WfmEngineExtract(const char *source, const char *destination,
           destination[strlen(destination) - 1] == '/' ? "" : "/",
           extractSpec->DefaultName().Ptr()) >= (int)sizeof(nested))
         return WFM_ENGINE_IO_ERROR;
-      const int nestedResult = WfmEngineExtract(nested, destination, password,
-          overwrite, callbacks, message, messageSize);
+      const int nestedResult = WfmEngineExtractWithOptions(nested, destination, password,
+          overwrite, callbacks, options, message, messageSize);
       if (nestedResult == WFM_ENGINE_OK)
       {
         unlink(nested);
@@ -1299,8 +1604,8 @@ int WfmEngineExtract(const char *source, const char *destination,
           destination[strlen(destination) - 1] == '/' ? "" : "/",
           nestedName.Ptr()) >= (int)sizeof(nested))
         return WFM_ENGINE_IO_ERROR;
-      const int nestedResult = WfmEngineExtract(nested, destination, password,
-          overwrite, callbacks, message, messageSize);
+      const int nestedResult = WfmEngineExtractWithOptions(nested, destination, password,
+          overwrite, callbacks, options, message, messageSize);
       if (nestedResult == WFM_ENGINE_OK)
       {
         unlink(nested);
@@ -1321,6 +1626,11 @@ int WfmEngineExtract(const char *source, const char *destination,
       extractSpec->AbortCurrentOutput();
       return nestedResult;
     }
+    if (continuing && !checkpoint.SourceUnchanged())
+    {
+      SetMessage(message, messageSize, "Archive changed during continuation");
+      return WFM_ENGINE_DATA_ERROR;
+    }
     extractSpec->FinishOutputs();
     return WFM_ENGINE_OK;
   }
@@ -1329,4 +1639,12 @@ int WfmEngineExtract(const char *source, const char *destination,
     SetMessage(message, messageSize, "Archive extraction failed");
     return WFM_ENGINE_DATA_ERROR;
   }
+}
+
+int WfmEngineExtract(const char *source, const char *destination,
+    const char *password, bool overwrite, const WfmEngineCallbacks *callbacks,
+    char *message, unsigned int messageSize)
+{
+  return WfmEngineExtractWithOptions(source, destination, password, overwrite,
+      callbacks, NULL, message, messageSize);
 }

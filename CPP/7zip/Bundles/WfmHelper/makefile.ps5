@@ -1,7 +1,7 @@
 PROG := wfm-7zip-helper.elf
 .DEFAULT_GOAL := all
 BUILD_DIR := _o_ps5/release
-SOURCES := Main.cpp WfmProtocol.cpp
+SOURCES := Main.cpp WfmProtocol.cpp WfmOptions.cpp
 OBJECTS := $(SOURCES:%.cpp=$(BUILD_DIR)/%.o)
 include EngineObjects.mk
 include UnrarObjects.mk

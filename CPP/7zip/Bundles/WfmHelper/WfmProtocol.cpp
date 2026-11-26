@@ -7,6 +7,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 static const unsigned char kMagic[4] = { 'W', '7', 'H', 'P' };
 
 static uint16_t Get16(const unsigned char *p)
